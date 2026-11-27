@@ -208,11 +208,32 @@
 </section>
 
 {# ---------------- 旧方案 ---------------- #}
-<section class="card">
+<section class="card" id="plans">
   <h2>④ 已保存方案与核实失效检查（{{ plans|length }}）</h2>
   <p class="muted small">
     每次找到的方案都会存入 SQLite。核实新的现用班报后，凡使用了这些班次备选的旧方案立即标记为“已不可用”，不再作为可用方案展示。
   </p>
+
+  <div class="slim-box">
+    <p class="muted small">
+      <strong>轨迹瘦身：</strong>逐班存量若能由“班报 + 当时选单”逐值还原，落库时不再逐班存储（读取时实时还原）；
+      有任何一点对不上的旧轨迹保留原值。新搜索已自动瘦身；这里可对<strong>本航次</strong>的旧数据分批处理——
+      每批一个事务，某批写入失败会整批保持原样、可重试，处理期间其他航次照常保存搜索。
+    </p>
+    <form action="{{ url_for('slim_case', case_id=case.id) }}" method="post" class="inline-form slim-form">
+      <label class="slim-label">每批
+        <input type="number" name="batch_size" value="20" min="1" max="500" class="batch-input"> 条
+      </label>
+      <button class="btn" type="submit">分批瘦身旧方案</button>
+      {% if unslimmed_plans %}
+        <span class="badge badge-stale">待瘦身 {{ unslimmed_plans }} 条</span>
+      {% else %}
+        <span class="badge badge-optimal">旧方案均已瘦身</span>
+      {% endif %}
+      {% if last_result_slimmed %}<span class="muted small">最近一次搜索：已瘦身存储</span>{% endif %}
+    </form>
+  </div>
+
   {% if plans %}
   <ul class="plan-list">
     {% for p in plans %}
@@ -226,6 +247,8 @@
           {% else %}
             <span class="badge badge-usable">当前可用 · 但已不是最少换班最优解</span>
           {% endif %}
+          {% if p.row.slimmed_at %}<span class="badge badge-slim" title="逐班轨迹已改为按班报+选单实时还原，不再逐班落库">已瘦身</span>{% endif %}
+          <a class="btn btn-tiny btn-ghost" href="{{ url_for('plan_detail', case_id=case.id, plan_id=p.row.id) }}">当时轨迹</a>
           <span class="muted small plan-time">{{ p.row.created_at|dt }}</span>
         </div>
         <div class="plan-body">

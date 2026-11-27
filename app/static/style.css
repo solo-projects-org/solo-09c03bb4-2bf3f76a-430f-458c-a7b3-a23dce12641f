@@ -144,6 +144,13 @@ input[type="file"] { font-size: 13.5px; }
 .badge-stale { background: var(--stale-soft); color: #4b5563; border: 1px solid #d4d8de; }
 .badge-usable { background: var(--primary-soft); color: var(--primary); }
 .badge-optimal { background: var(--ok-soft); color: var(--ok); border: 1px solid #b6e0c8; }
+.badge-slim { background: var(--primary-soft); color: var(--primary); border: 1px dashed #9db8f0; }
+
+/* 轨迹瘦身 */
+.slim-box { border: 1px dashed var(--line); border-radius: 10px; padding: 10px 14px; margin: 10px 0 14px; background: #fafbfe; }
+.slim-form { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.slim-label { font-size: 13.5px; color: var(--muted); display: inline-flex; align-items: center; gap: 6px; }
+.batch-input { width: 64px; padding: 4px 6px; border: 1px solid var(--line); border-radius: 7px; }
 .swap-chip {
   display: inline-block; margin: 2px 4px 2px 0; padding: 3px 10px; border-radius: 8px;
   background: var(--alt-soft); color: var(--alt-ink); font-weight: 700; font-size: 13px;

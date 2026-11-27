@@ -14,16 +14,24 @@
 - 闭合账中寻找使总耗油结论翻转、换单数（选备选的班数）最少的方案。
 
 耗油限额比较采用严格大于：总耗油 > 限额 为“超额”，否则（含恰好相等）为“未超额”。
+
+轨迹瘦身
+--------
+搜索结果 JSON 里的逐班存量轨迹（baseline.stocks、plan.stocks、plan.closure.stocks）
+只要能由“班报 + 当时选单”逐值还原，落库时就不再逐班存储，改存瘦身标记
+``{"__slimmed_stocks__": true}``；读取时按同一选单重算还原。旧轨迹有任何一点
+对不上（或选单缺失）就保留原值，绝不改写。
 """
 
 from __future__ import annotations
 
+import copy
 import csv
 import io
 import re
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
-from typing import Any, Iterable, Sequence
+from typing import Any, Iterable, Iterator, Sequence
 
 MAX_SHIFTS = 14
 
@@ -717,3 +725,105 @@ def plan_usability(swaps: Sequence[int], verified_positions: Iterable[int]) -> d
         "conflicts": conflicts,
         "conflict_shift_nos": [p + 1 for p in conflicts],
     }
+
+
+# ---------------------------------------------------------------------------
+# 逐班存量轨迹：瘦身与还原
+# ---------------------------------------------------------------------------
+
+#: 轨迹被瘦身后的占位标记：``"stocks": {"__slimmed_stocks__": true}``
+SLIMMED_STOCKS_KEY = "__slimmed_stocks__"
+
+
+def is_slimmed_stocks(value: Any) -> bool:
+    return isinstance(value, dict) and value.get(SLIMMED_STOCKS_KEY) is True
+
+
+def _plan_choices(plan: dict[str, Any], n: int) -> list[int] | None:
+    """从方案 JSON 还原整份选单（0=现用 1=备选）；无法确定时返回 None。"""
+    closure = plan.get("closure")
+    if isinstance(closure, dict):
+        choices = closure.get("choices")
+        if (
+            isinstance(choices, list)
+            and len(choices) == n
+            and all(isinstance(c, int) and not isinstance(c, bool) and c in (0, 1) for c in choices)
+        ):
+            return [int(c) for c in choices]
+    swaps = plan.get("swaps")
+    if isinstance(swaps, list) and all(isinstance(p, int) and not isinstance(p, bool) and 0 <= p < n for p in swaps):
+        choices = [0] * n
+        for p in swaps:
+            choices[p] = 1
+        return choices
+    return None
+
+
+def _iter_stock_holders(result: dict[str, Any], n: int) -> Iterator[tuple[dict[str, Any], list[int] | None]]:
+    """产出结果 JSON 中每个带逐班存量轨迹的对象及其选单（baseline / plan / plan.closure）。"""
+    baseline = result.get("baseline")
+    if isinstance(baseline, dict):
+        yield baseline, [0] * n
+    plan = result.get("plan")
+    if isinstance(plan, dict):
+        choices = _plan_choices(plan, n)
+        yield plan, choices
+        closure = plan.get("closure")
+        if isinstance(closure, dict):
+            yield closure, choices
+
+
+def slim_result_trajectories(
+    result: dict[str, Any],
+    shifts: Sequence[Shift],
+    initial_stock: Decimal | int | str,
+    final_stock: Decimal | int | str,
+    capacity: Decimal | int | str,
+) -> tuple[dict[str, Any], int, int]:
+    """把能由“班报 + 当时选单”逐值还原的逐班存量轨迹替换为瘦身标记。
+
+    返回 ``(新结果, 已瘦身轨迹数, 保留原值轨迹数)``；入参不被修改。
+    轨迹有任何一点对不上（或选单缺失、长度不符）就原样保留。
+    """
+    new_result = copy.deepcopy(result)
+    n = len(shifts)
+    slimmed = 0
+    kept = 0
+    for holder, choices in _iter_stock_holders(new_result, n):
+        stocks = holder.get("stocks")
+        if not isinstance(stocks, list):
+            continue  # 无轨迹或已是瘦身标记
+        if choices is None or len(stocks) != n:
+            kept += 1
+            continue
+        evaluated = evaluate_choices(shifts, initial_stock, final_stock, capacity, choices)
+        if all(num_to_json(s) == stored for s, stored in zip(evaluated.stocks, stocks)):
+            holder["stocks"] = {SLIMMED_STOCKS_KEY: True}
+            slimmed += 1
+        else:
+            kept += 1
+    return new_result, slimmed, kept
+
+
+def restore_result_trajectories(
+    result: dict[str, Any],
+    shifts: Sequence[Shift],
+    initial_stock: Decimal | int | str,
+    final_stock: Decimal | int | str,
+    capacity: Decimal | int | str,
+) -> dict[str, Any]:
+    """把结果 JSON 里的瘦身标记还原为逐班存量数组（按班报 + 结果内选单重算）。
+
+    入参不被修改；未瘦身的轨迹原样保留。还原只依赖结果内保存的选单与
+    航次班报/参数，不读取当前核实状态，历史结果不会被重算。
+    """
+    new_result = copy.deepcopy(result)
+    n = len(shifts)
+    for holder, choices in _iter_stock_holders(new_result, n):
+        if not is_slimmed_stocks(holder.get("stocks")):
+            continue
+        if choices is None:
+            continue  # 选单缺失无法还原（正常数据不会发生），保留标记
+        evaluated = evaluate_choices(shifts, initial_stock, final_stock, capacity, choices)
+        holder["stocks"] = [num_to_json(s) for s in evaluated.stocks]
+    return new_result

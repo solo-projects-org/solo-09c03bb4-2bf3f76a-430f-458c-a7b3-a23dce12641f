@@ -19,7 +19,7 @@ from flask import (
 )
 
 from . import core, sample_data, storage
-from .core import AuditError, Shift, Report, parse_nonneg_decimal
+from .core import AuditError, Shift, parse_nonneg_decimal
 
 
 # ---------------------------------------------------------------------------
@@ -105,25 +105,18 @@ def _parse_shifts_from_payload(req: Any) -> tuple[list[Shift], str | None]:
 
 
 def _shifts_to_domain(rows: list[Any]) -> list[Shift]:
-    return [
-        Shift(
-            pos=int(r["pos"]),
-            current=Report(int(r["cur_refuel"]), int(r["cur_consume"])),
-            alternative=Report(int(r["alt_refuel"]), int(r["alt_consume"])),
-            label=r["label"] or f"第 {int(r['pos']) + 1} 班",
-            time_label=r["time_label"] or "",
-        )
-        for r in rows
-    ]
+    return storage.shifts_to_domain(rows)
 
 
 def _case_decimals(case: Any) -> dict[str, Decimal]:
-    return {
-        "initial_stock": Decimal(case["initial_stock"]),
-        "final_stock": Decimal(case["final_stock"]),
-        "capacity": Decimal(case["capacity"]),
-        "fuel_limit": Decimal(case["fuel_limit"]),
-    }
+    return storage.case_params_decimal(case)
+
+
+def _restore_result(case_id: int, result: Any) -> Any:
+    """读取历史结果 JSON 时还原被瘦身的逐班轨迹；解析失败返回 None。"""
+    if not isinstance(result, dict):
+        return None
+    return storage.restore_result_for_case(case_id, result)
 
 
 def _build_detail(case_id: int) -> dict[str, Any]:
@@ -188,7 +181,7 @@ def _build_detail(case_id: int) -> dict[str, Any]:
         swaps = json.loads(plan_row["swaps_json"])
         usability = core.plan_usability(swaps, verified)
         try:
-            full_result = json.loads(plan_row["result_json"])
+            full_result = _restore_result(case_id, json.loads(plan_row["result_json"]))
         except (TypeError, ValueError):
             full_result = None
         is_optimal = (
@@ -212,7 +205,8 @@ def _build_detail(case_id: int) -> dict[str, Any]:
     last_result = None
     if case["last_result_json"]:
         try:
-            last_result = json.loads(case["last_result_json"])
+            # 最近一次搜索当时的结果：仅还原被瘦身的轨迹，核实条件等字段原样
+            last_result = _restore_result(case_id, json.loads(case["last_result_json"]))
         except (TypeError, ValueError):
             last_result = None
 
@@ -226,6 +220,9 @@ def _build_detail(case_id: int) -> dict[str, Any]:
         "current_search": current_search,
         "plans": plan_views,
         "last_result": last_result,
+        "unslimmed_plans": storage.count_unslimmed_plans(case_id),
+        "last_result_slimmed": bool(case["last_result_json"])
+        and core.SLIMMED_STOCKS_KEY in case["last_result_json"],
     }
 
 
@@ -361,6 +358,95 @@ def register_routes(app: Flask) -> None:
         flash(f"核查 #{case_id} 已删除。", "success")
         return redirect(url_for("index"))
 
+    def _build_plan_view(case_id: int, plan_id: int) -> dict[str, Any]:
+        """按原方案号打开当时保存的结果（轨迹必要时按班报+选单还原）。"""
+        case = storage.get_case(case_id)
+        if case is None:
+            abort(404)
+        plan_row = storage.get_plan(case_id, plan_id)
+        if plan_row is None:
+            abort(404)
+        shifts = _shifts_to_domain(storage.list_shifts(case_id))
+        params = _case_decimals(case)
+        try:
+            result = _restore_result(case_id, json.loads(plan_row["result_json"]))
+        except (TypeError, ValueError):
+            result = None
+        swaps = json.loads(plan_row["swaps_json"])
+        usability = core.plan_usability(swaps, storage.verified_positions(case_id))
+
+        # 逐班轨迹视图：选用哪份日志 + 当时续算的班末存量
+        trajectory = []
+        plan = result.get("plan") if isinstance(result, dict) else None
+        stocks = plan.get("stocks") if isinstance(plan, dict) else None
+        if isinstance(stocks, list) and len(stocks) == len(shifts):
+            for i, shift in enumerate(shifts):
+                use_alt = i in swaps
+                report = shift.alternative if use_alt else shift.current
+                trajectory.append(
+                    {
+                        "label": shift.display_name,
+                        "use_alt": use_alt,
+                        "refuel": report.refuel,
+                        "consume": report.consume,
+                        "stock_display": core.format_liters(stocks[i]),
+                    }
+                )
+
+        return {
+            "case": case,
+            "plan_row": plan_row,
+            "swaps": swaps,
+            "swap_nos": [p + 1 for p in swaps],
+            "result": result,
+            "trajectory": trajectory,
+            "usability": usability,
+            "conclusion_zh": core.conclusion_zh(plan_row["conclusion"]),
+            "total_consume_display": core.format_liters(plan_row["total_consume"]),
+            "verified_at_search": (
+                sorted(int(p) for p in result.get("verified_positions", []))
+                if isinstance(result, dict)
+                else []
+            ),
+        }
+
+    @app.get("/cases/<int:case_id>/plans/<int:plan_id>")
+    def plan_detail(case_id: int, plan_id: int) -> str:
+        view = _build_plan_view(case_id, plan_id)
+        return render_template("plan_detail.html", **view)
+
+    @app.post("/cases/<int:case_id>/slim")
+    def slim_case(case_id: int):
+        if storage.get_case(case_id) is None:
+            abort(404)
+        try:
+            batch_size = int(request.form.get("batch_size", "20"))
+        except (TypeError, ValueError):
+            batch_size = 20
+        summary = storage.slim_case_history(case_id, batch_size)
+        failed = summary["failed_batch"]
+        if failed is not None:
+            flash(
+                f"第 {failed['batch']} 批写入失败（{failed.get('error', '未知错误')}），"
+                f"该批已整批回滚、保持原样可查，可稍后重试。"
+                f"此前已瘦身 {summary['plans_slimmed']} 条、保留原值 {summary['plans_kept']} 条，"
+                f"剩余 {summary['remaining_plans']} 条未处理。",
+                "error",
+            )
+        elif summary["plans_processed"] == 0 and summary["last_result"] in ("skipped", "kept"):
+            flash("没有需要瘦身的旧数据：方案与最近一次搜索均已是瘦身存储。", "success")
+        else:
+            last_zh = {"slimmed": "已瘦身", "kept": "保留原值", "skipped": "无需处理"}.get(
+                summary["last_result"], summary["last_result"]
+            )
+            flash(
+                f"分批瘦身完成：{len(summary['batches'])} 批共处理 {summary['plans_processed']} 条方案"
+                f"（瘦身 {summary['plans_slimmed']} 条、对不上保留原值 {summary['plans_kept']} 条），"
+                f"最近一次搜索：{last_zh}。按原方案号仍可打开当时的轨迹。",
+                "success",
+            )
+        return redirect(url_for("case_detail", case_id=case_id) + "#plans")
+
     # ---------------- JSON API ----------------
 
     @app.get("/api/cases")
@@ -409,10 +495,14 @@ def register_routes(app: Flask) -> None:
     def api_case_detail(case_id: int):
         view = _build_detail(case_id)
         case = view["case"]
+        case_dict = {k: case[k] for k in case.keys()}
+        if view["last_result"] is not None:
+            # last_result_json 对外仍是还原后的完整结果串，瘦身只是落库细节
+            case_dict["last_result_json"] = json.dumps(view["last_result"], ensure_ascii=False)
         return jsonify(
             {
                 "ok": True,
-                "case": {k: case[k] for k in case.keys()},
+                "case": case_dict,
                 "verified_positions_0based": sorted(view["verified"]),
                 "verified_shift_nos": [p + 1 for p in sorted(view["verified"])],
                 "baseline": view["baseline"],
@@ -487,6 +577,50 @@ def register_routes(app: Flask) -> None:
             plan_id = storage.add_plan(case_id, result)
         storage.save_search_state(case_id, result, plan_id)
         return jsonify({"ok": True, "plan_id": plan_id, "result": result})
+
+    @app.get("/api/cases/<int:case_id>/plans/<int:plan_id>")
+    def api_plan_detail(case_id: int, plan_id: int):
+        """按原方案号读回当时保存的完整结果（瘦身轨迹读取时还原）。"""
+        if storage.get_case(case_id) is None:
+            return jsonify({"ok": False, "error": "case not found"}), 404
+        plan_row = storage.get_plan(case_id, plan_id)
+        if plan_row is None:
+            return jsonify({"ok": False, "error": "plan not found"}), 404
+        try:
+            result = _restore_result(case_id, json.loads(plan_row["result_json"]))
+        except (TypeError, ValueError):
+            result = None
+        swaps = json.loads(plan_row["swaps_json"])
+        return jsonify(
+            {
+                "ok": True,
+                "plan": {
+                    "id": plan_row["id"],
+                    "swaps_0based": swaps,
+                    "swapped_shift_nos": [p + 1 for p in swaps],
+                    "swap_count": plan_row["swap_count"],
+                    "total_consume": plan_row["total_consume"],
+                    "conclusion": plan_row["conclusion"],
+                    "created_at": plan_row["created_at"],
+                    "slimmed": plan_row["slimmed_at"] is not None,
+                },
+                "result": result,
+            }
+        )
+
+    @app.post("/api/cases/<int:case_id>/slim")
+    def api_slim_case(case_id: int):
+        """对单个航次分批瘦身旧方案与最近一次搜索结果（可重试）。"""
+        if storage.get_case(case_id) is None:
+            return jsonify({"ok": False, "error": "case not found"}), 404
+        body = request.get_json(silent=True) if request.is_json else request.form
+        body = body or {}
+        try:
+            batch_size = int(body.get("batch_size", 20))
+        except (TypeError, ValueError):
+            return jsonify({"ok": False, "error": "batch_size 必须是整数"}), 400
+        summary = storage.slim_case_history(case_id, batch_size)
+        return jsonify({"ok": summary["failed_batch"] is None, "summary": summary})
 
     @app.post("/api/analyze")
     def api_analyze():

@@ -1,4 +1,10 @@
-"""SQLite 存储：航次核查、班报、核实记录、历史方案。"""
+"""SQLite 存储：航次核查、班报、核实记录、历史方案。
+
+逐班存量轨迹不再逐班落库：能由“班报 + 当时选单”逐值还原的轨迹，保存时
+替换为瘦身标记（见 ``core.slim_result_trajectories``），读取时还原；
+对不上的旧轨迹保留原值。``slim_case_history`` 按航次分批处理旧数据，
+每批一个事务，某批写失败整批回滚、保持原样可查，之后可重试。
+"""
 
 from __future__ import annotations
 
@@ -6,10 +12,13 @@ import json
 import os
 import sqlite3
 from datetime import datetime, timezone
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
 from flask import Flask, g
+
+from . import core
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS cases (
@@ -58,6 +67,7 @@ CREATE TABLE IF NOT EXISTS plans (
     total_consume TEXT NOT NULL,
     conclusion TEXT NOT NULL,
     result_json TEXT NOT NULL,
+    slimmed_at TEXT,
     created_at TEXT NOT NULL
 );
 
@@ -65,6 +75,9 @@ CREATE INDEX IF NOT EXISTS idx_shifts_case ON shifts(case_id, pos);
 CREATE INDEX IF NOT EXISTS idx_verifications_case ON verifications(case_id);
 CREATE INDEX IF NOT EXISTS idx_plans_case ON plans(case_id, id);
 """
+
+#: 老库补列：(表, 列, 列定义)。plans.slimmed_at 为 NULL 表示尚未做过瘦身处理。
+_MIGRATIONS = ("plans", "slimmed_at", "slimmed_at TEXT"),
 
 
 def utc_now_iso() -> str:
@@ -105,6 +118,14 @@ def close_db(_exc: BaseException | None = None) -> None:
         db.close()
 
 
+def _migrate(conn: sqlite3.Connection) -> None:
+    """对已存在的老库补列（CREATE TABLE IF NOT EXISTS 不会修改旧表）。"""
+    for table, column, ddl in _MIGRATIONS:
+        cols = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+        if column not in cols:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {ddl}")
+
+
 def init_db(app: Flask | None = None) -> None:
     """可在应用启动时直接调用（不依赖请求上下文）。"""
     if app is not None:
@@ -116,6 +137,7 @@ def init_db(app: Flask | None = None) -> None:
     try:
         conn.execute("PRAGMA busy_timeout = 5000")
         conn.executescript(SCHEMA)
+        _migrate(conn)
         conn.commit()
     finally:
         conn.close()
@@ -209,6 +231,65 @@ def list_shifts(case_id: int) -> list[sqlite3.Row]:
 
 
 # ---------------------------------------------------------------------------
+# 领域对象 / 轨迹瘦身
+# ---------------------------------------------------------------------------
+
+
+def shifts_to_domain(rows: list[sqlite3.Row]) -> list[core.Shift]:
+    return [
+        core.Shift(
+            pos=int(r["pos"]),
+            current=core.Report(int(r["cur_refuel"]), int(r["cur_consume"])),
+            alternative=core.Report(int(r["alt_refuel"]), int(r["alt_consume"])),
+            label=r["label"] or f"第 {int(r['pos']) + 1} 班",
+            time_label=r["time_label"] or "",
+        )
+        for r in rows
+    ]
+
+
+def case_params_decimal(case: sqlite3.Row) -> dict[str, Decimal]:
+    return {
+        "initial_stock": Decimal(case["initial_stock"]),
+        "final_stock": Decimal(case["final_stock"]),
+        "capacity": Decimal(case["capacity"]),
+        "fuel_limit": Decimal(case["fuel_limit"]),
+    }
+
+
+def case_domain(case_id: int) -> tuple[list[core.Shift], dict[str, Decimal]] | None:
+    """航次的班报与四个核查参数（轨迹还原/瘦身校验的输入）；航次不存在返回 None。"""
+    case = get_case(case_id)
+    if case is None:
+        return None
+    return shifts_to_domain(list_shifts(case_id)), case_params_decimal(case)
+
+
+def slim_result_for_case(case_id: int, result: dict[str, Any]) -> dict[str, Any]:
+    """保存前调用：能逐值还原的轨迹替换为瘦身标记；其余字段（含当时的
+    核实条件 verified_positions、结论与汇总值）原样保留。"""
+    domain = case_domain(case_id)
+    if domain is None:
+        return result
+    shifts, params = domain
+    slimmed, _, _ = core.slim_result_trajectories(
+        result, shifts, params["initial_stock"], params["final_stock"], params["capacity"]
+    )
+    return slimmed
+
+
+def restore_result_for_case(case_id: int, result: dict[str, Any]) -> dict[str, Any]:
+    """读取时调用：把瘦身标记还原为逐班存量数组，返回完整结果 JSON。"""
+    domain = case_domain(case_id)
+    if domain is None:
+        return result
+    shifts, params = domain
+    return core.restore_result_trajectories(
+        result, shifts, params["initial_stock"], params["final_stock"], params["capacity"]
+    )
+
+
+# ---------------------------------------------------------------------------
 # Verifications
 # ---------------------------------------------------------------------------
 
@@ -278,14 +359,18 @@ def add_plan(case_id: int, result: dict[str, Any]) -> int:
     swaps = sorted(plan["swaps"])
     existing = find_plan_by_swaps(case_id, swaps)
     if existing is not None:
+        # 同一方案号沿用首次保存的结果（当时的核实条件与轨迹）；
+        # 最近一次搜索自己的条件与结果由 save_search_state 独立保存。
         return int(existing["id"])
 
+    stored_result = slim_result_for_case(case_id, result)
+    now = utc_now_iso()
     db = get_db()
     cur = db.execute(
         """
         INSERT INTO plans (case_id, swaps_json, swap_count, total_consume,
-                           conclusion, result_json, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
+                           conclusion, result_json, slimmed_at, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             case_id,
@@ -293,12 +378,19 @@ def add_plan(case_id: int, result: dict[str, Any]) -> int:
             plan["swap_count"],
             str(plan["total_consume"]),
             plan["conclusion"],
-            json.dumps(result, ensure_ascii=False),
-            utc_now_iso(),
+            json.dumps(stored_result, ensure_ascii=False),
+            now,
+            now,
         ),
     )
     db.commit()
     return int(cur.lastrowid)
+
+
+def get_plan(case_id: int, plan_id: int) -> sqlite3.Row | None:
+    return get_db().execute(
+        "SELECT * FROM plans WHERE case_id = ? AND id = ?", (case_id, plan_id)
+    ).fetchone()
 
 
 def list_plans(case_id: int) -> list[sqlite3.Row]:
@@ -309,7 +401,18 @@ def list_plans(case_id: int) -> list[sqlite3.Row]:
     )
 
 
+def count_unslimmed_plans(case_id: int) -> int:
+    row = get_db().execute(
+        "SELECT COUNT(*) AS c FROM plans WHERE case_id = ? AND slimmed_at IS NULL",
+        (case_id,),
+    ).fetchone()
+    return int(row["c"])
+
+
 def save_search_state(case_id: int, result: dict[str, Any], plan_id: int | None) -> None:
+    # 最近一次搜索自含当时的核实条件与结果，仅把可还原的逐班轨迹瘦身；
+    # 读取时按结果内选单还原，不拿当前核实状态重算。
+    stored_result = slim_result_for_case(case_id, result)
     db = get_db()
     db.execute(
         """
@@ -321,8 +424,135 @@ def save_search_state(case_id: int, result: dict[str, Any], plan_id: int | None)
             utc_now_iso(),
             1 if result.get("found") else 0,
             plan_id,
-            json.dumps(result, ensure_ascii=False),
+            json.dumps(stored_result, ensure_ascii=False),
             case_id,
         ),
     )
     db.commit()
+
+
+# ---------------------------------------------------------------------------
+# 旧数据分批瘦身
+# ---------------------------------------------------------------------------
+
+
+def _write_slimmed_plan(db: sqlite3.Connection, plan_id: int, result_json: str, now: str) -> None:
+    """单条方案的瘦身写入（独立出来便于测试注入写失败）。"""
+    db.execute(
+        "UPDATE plans SET result_json = ?, slimmed_at = ? WHERE id = ?",
+        (result_json, now, plan_id),
+    )
+
+
+def slim_case_history(case_id: int, batch_size: int = 20) -> dict[str, Any]:
+    """对单个航次的旧方案与最近一次搜索结果分批瘦身。
+
+    - 只处理本航次的行，其他航次照常读写；
+    - 每批 ``batch_size`` 条方案一个事务：整批要么全部写入，要么整批回滚、
+      保持原样可查；某批写失败即停止，已提交的批次保留，剩余之后可重试；
+    - 轨迹有任何一点对不上的方案保留原值（计入 ``plans_kept``）；
+    - 航次的最近一次搜索结果最后单独一批处理。
+    """
+    domain = case_domain(case_id)
+    if domain is None:
+        raise LookupError(f"case {case_id} not found")
+    shifts, params = domain
+    eval_args = (shifts, params["initial_stock"], params["final_stock"], params["capacity"])
+
+    batch_size = max(1, min(int(batch_size), 500))
+    db = get_db()
+    summary: dict[str, Any] = {
+        "case_id": case_id,
+        "batch_size": batch_size,
+        "plans_pending": 0,
+        "plans_processed": 0,
+        "plans_slimmed": 0,
+        "plans_kept": 0,
+        "trajectories_slimmed": 0,
+        "trajectories_kept": 0,
+        "batches": [],
+        "failed_batch": None,
+        "last_result": "skipped",
+        "remaining_plans": 0,
+    }
+
+    rows = list(
+        db.execute(
+            """
+            SELECT id, result_json FROM plans
+             WHERE case_id = ? AND slimmed_at IS NULL
+             ORDER BY id
+            """,
+            (case_id,),
+        ).fetchall()
+    )
+    summary["plans_pending"] = len(rows)
+
+    for batch_no, start in enumerate(range(0, len(rows), batch_size), start=1):
+        batch = rows[start : start + batch_size]
+        batch_info: dict[str, Any] = {
+            "batch": batch_no,
+            "plan_ids": [int(r["id"]) for r in batch],
+            "status": "ok",
+        }
+        processed = slimmed = kept = 0
+        traj_slimmed = traj_kept = 0
+        try:
+            # 默认隔离级别下，首个 UPDATE 隐式开启事务，commit/rollback 以批为单位
+            now = utc_now_iso()
+            for row in batch:
+                plan_id = int(row["id"])
+                try:
+                    result = json.loads(row["result_json"])
+                    new_result, s, k = core.slim_result_trajectories(result, *eval_args)
+                except Exception:
+                    # 单条数据无法解析/校验：保留原值，按已处理标记，不拖垮整批
+                    new_result, s, k = None, 0, 1
+                if new_result is not None and s > 0:
+                    _write_slimmed_plan(db, plan_id, json.dumps(new_result, ensure_ascii=False), now)
+                    slimmed += 1
+                else:
+                    db.execute("UPDATE plans SET slimmed_at = ? WHERE id = ?", (now, plan_id))
+                    kept += 1
+                traj_slimmed += s
+                traj_kept += k
+                processed += 1
+            db.commit()
+        except Exception as exc:
+            # 某批写入失败：整批回滚，该批所有行保持原样可查，之后可重试
+            db.rollback()
+            batch_info["status"] = "failed"
+            batch_info["error"] = str(exc)
+            summary["failed_batch"] = batch_info
+            summary["batches"].append(batch_info)
+            break
+        summary["plans_processed"] += processed
+        summary["plans_slimmed"] += slimmed
+        summary["plans_kept"] += kept
+        summary["trajectories_slimmed"] += traj_slimmed
+        summary["trajectories_kept"] += traj_kept
+        summary["batches"].append(batch_info)
+
+    # 最近一次搜索结果：无失败时最后单独一批处理（瘦的是它自己当时的结果，
+    # 不触碰 verified_positions 等核实条件字段）
+    if summary["failed_batch"] is None:
+        case = get_case(case_id)
+        raw = case["last_result_json"] if case is not None else None
+        if raw and core.SLIMMED_STOCKS_KEY not in raw:
+            try:
+                result = json.loads(raw)
+                new_result, s, _k = core.slim_result_trajectories(result, *eval_args)
+                if s > 0:
+                    db.execute(
+                        "UPDATE cases SET last_result_json = ? WHERE id = ?",
+                        (json.dumps(new_result, ensure_ascii=False), case_id),
+                    )
+                db.commit()
+                summary["last_result"] = "slimmed" if s > 0 else "kept"
+            except Exception as exc:
+                db.rollback()
+                summary["last_result"] = "failed"
+                summary["last_result_error"] = str(exc)
+
+    summary["remaining_plans"] = count_unslimmed_plans(case_id)
+    return summary

@@ -7,7 +7,8 @@ Flask + SQLite 的内网审计小工具：上传按时间排列、**最多 14 �
 3. 现用账闭合时，结论口径为 `总耗油 > 限额 → 超额`，否则（含恰好相等）为未超额；
 4. 枚举全部 `2^N`（`N≤14`，最多 16384）种“整份二选一”选单，只保留闭合账，找出使结论翻转且**换单数最少**的一套，列出所换班次、翻转后总耗油与逐班存量轨迹；找不到会明确说明；
 5. 网页可把现用班报标记为“已核实”（SQLite 留痕，可撤销，撤销也记录时间）；已核实班次在所有方案中强制使用现用；
-6. 历史方案入库；核实后，任何使用了这些班次备选的旧方案立即标记 **“已不可用”** 并列出冲突班次，不再作为可用方案展示；仍可用的旧方案会另外标注是否仍是当前最少换班最优解。
+6. 历史方案入库；核实后，任何使用了这些班次备选的旧方案立即标记 **“已不可用”** 并列出冲突班次，不再作为可用方案展示；仍可用的旧方案会另外标注是否仍是当前最少换班最优解；
+7. **轨迹瘦身**：结果 JSON 里的逐班存量轨迹（`baseline.stocks`、`plan.stocks`、`plan.closure.stocks`）只要能由“班报 + 当时选单”逐值还原，落库时就不再逐班存储，改存瘦身标记 `{"__slimmed_stocks__": true}`，读取时按结果内保存的选单实时还原；旧轨迹有任何一点对不上就保留原值。核查页可对单个航次**分批**瘦身旧数据（每批一个事务，某批写入失败整批回滚、保持原样可查、可重试，处理期间其他航次照常保存搜索）；按原方案号仍可打开当时的轨迹。
 
 ---
 
@@ -119,6 +120,8 @@ S_i = S_{i-1} + R_i(x_i) − C_i(x_i)
 | `GET /cases/<id>` | 核查详情：闭合检查、基准结论、班报/核实、搜索、旧方案 |
 | `POST /cases/<id>/verify` | 标记/撤销核实（表单字段 `pos` 为 0 基序号，`action=verify\|unverify`） |
 | `POST /cases/<id>/search` | 按当前核实状态搜索并保存方案 |
+| `GET /cases/<id>/plans/<pid>` | 按原方案号打开当时保存的结果与逐班轨迹（瘦身轨迹读取时还原） |
+| `POST /cases/<id>/slim` | 对本航次旧方案与最近一次搜索分批瘦身（表单 `batch_size`，默认 20） |
 | `POST /cases/<id>/delete` | 删除核查 |
 | `GET /samples/<key>.csv` | 下载示例 CSV |
 | `GET /healthz` | 健康检查 |
@@ -144,10 +147,19 @@ POST /api/cases                      # multipart：四参数 + csv_file；或 JS
 GET  /api/cases/<id>                 # 基准、当前最优、全部旧方案及 usability
 POST /api/cases/<id>/verify          # JSON {"shift_no":3,"verified":true}
 POST /api/cases/<id>/search
+GET  /api/cases/<id>/plans/<pid>     # 按原方案号读回当时保存的完整结果（轨迹已还原）
+POST /api/cases/<id>/slim            # JSON {"batch_size":20}，返回分批处理汇总
 ```
 
 旧方案的可用性字段：`plans[].usability = {usable, conflicts, conflict_shift_nos}`；
 `usable=false` 即“用了已核实班次的备选，不可继续显示为可用”。
+
+**API 返回格式不变**：瘦身只改变落库内容，不改变任何既有接口的返回——`POST .../search`
+直接返回内存中的完整结果；`GET /api/cases/<id>` 的 `last_result` 在读取时把瘦身标记
+还原为逐班数组，字段与数值与瘦身前完全一致（`case` 对象字段集合也未变）。
+即使两次搜索沿用同一方案号（换班集合相同、方案去重），最近一次搜索的
+`last_result` 仍自含它当时的核实条件（`verified_positions`）与结果，读取时按结果内
+保存的选单还原轨迹，不拿当前核实状态重算；方案号下保存的则是首次搜索时的快照。
 
 ---
 
@@ -166,54 +178,56 @@ POST /api/cases/<id>/search
 │   ├── routes.py               # 页面 + JSON API
 │   ├── sample_data.py
 │   ├── assets/                 # 两份内置 CSV
-│   ├── templates/              # base/index/case_detail
+│   ├── templates/              # base/index/case_detail/plan_detail
 │   └── static/style.css
-└── tests/                      # 25 个 pytest 用例（核心 + Flask 端到端）
+└── tests/                      # 39 个 pytest 用例（核心 + Flask 端到端 + 轨迹瘦身）
 ```
 
 SQLite 表：
 
-- `cases`：四个参数、原始文件名、最近一次搜索状态/结果 JSON；
+- `cases`：四个参数、原始文件名、最近一次搜索状态/结果 JSON（结果中可还原的逐班轨迹已瘦身）；
 - `shifts`：按 `pos` 保存每班现用/备选四个整数；
 - `verifications`：核实记录，重复核实 upsert，撤销写 `revoked_at`（保留留痕）；
-- `plans`：每次找到的方案（换班列表、总耗油、结论、完整结果 JSON），相同换班集合去重。
+- `plans`：每次找到的方案（换班列表、总耗油、结论、完整结果 JSON），相同换班集合去重；
+  `slimmed_at` 记录瘦身处理时间（`NULL` = 尚未处理，是分批瘦身的处理对象；老库由
+  `init_db` 自动 `ALTER TABLE` 补列）。
+
+瘦身存储格式：结果 JSON 中可还原的逐班轨迹替换为 `{"__slimmed_stocks__": true}`，
+选单（`closure.choices` / `plan.swaps`）、核实条件、汇总值等全部保留；还原只需
+“班报 + 选单 + 航次参数”，与当前核实状态无关。`cases` 表未加列，其
+`last_result_json` 是否瘦身靠标记本身判断。
 
 ---
 
 ## 七、交付前核对与实测结果
 
-**核对方式**：通读全部改动、`python -m compileall app wsgi.py`、跑 pytest、用与镜像相同的 gunicorn 命令起真实 HTTP 服务并用 curl 走完整网页/API 流程。
+**核对方式**：通读全部改动、`python -m compileall app wsgi.py`、跑 pytest、用与镜像相同的 gunicorn 命令起真实 HTTP 服务并用 curl 走完整网页/API 流程（含一次分批瘦身与按方案号历史读回）。
 
 **实测环境**：Linux x86_64，Python 3.11.2，Flask 3.1.3，gunicorn 27.0.1，pytest 9.2.0（沙箱内无系统 pip，使用 `python -m venv --without-pip` + get-pip 引导的 `/workspace/.venv`；该目录不进镜像、已被 `.gitignore` 忽略）。
 
-1. **单元/端到端测试：`25 passed`**（`pytest tests/ -v` 全绿，约 1.3 s），覆盖：
-   - 示例数据基准闭合、1780 L 超额、最优解第 3 班 / 1630 L；
-   - 核实第 3 班后最优变为第 1、4 班；再核实第 1 班后找不到方案；
-   - 期末不符、班末存量 <0 / 超舱容；现用账不闭合时 `comparable=false`；
-   - 超过 14 班拒绝；非整数升报错并带行号；英文表头、无表头位置兜底、长表、“班别”表头不误判；
-   - 反方向翻转（未超额 → 超额）；14 班满配可接受且搜索 <5 s；
-   - Flask 页面、示例下载、multipart 上传、`/api/analyze`、核实后旧方案 `usability.usable=false` 等完整流程。
-2. **真实 gunicorn + 临时 SQLite 的 curl 黑盒走查**（2 worker）：
-   - `GET /healthz → 200`，首页与 `/static/style.css → 200`；
-   - 一键载入示例：页面出现“现用账闭合 ✓”“耗油超额”“1,780”；
-   - 网页搜索：“至少换 **1** 张”“第 3 班 → 备选”“1,630”；
-   - 核实第 3 班后未重新搜索：页面出现“已不可用”徽章与“失效原因：第 3 班……”；
-   - 再搜索：“至少换 **2** 张”“第 1 班 → 备选”“第 4 班 → 备选”，新方案带“仍是最少换班最优解”；
-   - 再核实第 1 班并搜索：出现“找不到结论相反的闭合账”；
-   - API 断言：首次 `swap_shift_nos=[3]`；核实后旧 plan `usability.usable=false / conflict_shift_nos=[3]`；再搜索 `[1,4]`；再核实第 1 班 `found=false`；
-   - 15 班 CSV 经 API 返回 `400 最多允许 14 个班，当前解析到 15 个班`；
-   - 不闭合示例：页面出现“现用账不闭合 —— 按规则不作比较”，API `comparable=false, reason_code=baseline_not_closed`；
-   - GB18030 编码 CSV multipart 上传成功；英文表头 `/api/analyze` 正常；未知 case / sample 返回 404；gunicorn 错误日志无 traceback。
-3. **性能**：14 班满配全枚举平均约 **0.20 s/次**（本机），详情页常规响应几十毫秒。
+1. **单元/端到端测试：`39 passed`**（`pytest tests/ -q` 全绿，约 3 s），覆盖：
+   - 既有 25 项：示例基准闭合/超额、最优解与核实约束、不闭合不比较、14 班上限、CSV 各形态、页面与 API 全流程；
+   - 新增 14 项（`tests/test_slim.py`）：瘦身/还原逐值一致（含非整数轨迹的字符串形式）、对不上保留原值、缺 `choices` 时按 `swaps` 还原、未找到方案的 baseline 轨迹也可瘦身；新搜索落库即瘦身而搜索/详情 API 返回完整轨迹、`case` 字段集合不变；旧方案分批瘦身（批次划分、`slimmed_at` 标记、重跑为空）、对不上的旧轨迹保留原值、**写失败整批回滚且可重试**、瘦身期间其他航次照常搜索保存、同一方案号沿用时最近一次搜索保留自己的核实条件、老库 `ALTER TABLE` 迁移。
+2. **真实 gunicorn + 临时 SQLite 的 curl 黑盒走查**（2 worker，脚本见交付说明）：
+   - 既有流程全绿：示例载入、“至少换 1 张：第 3 班”、核实后旧方案“已不可用”、再搜索“第 1、4 班”、再核实后“找不到结论相反的闭合账”；
+   - 搜索后直查 SQLite：`plans.result_json` 与 `cases.last_result_json` 中三份轨迹均为 `{"__slimmed_stocks__": true}`，选单/`verified_positions` 保留；
+   - `GET /api/cases/<id>` 的 `last_result` 还原为 `[1100,900,1150,800,720]`，`case` 字段集合与瘦身前一致；
+   - 手工插入 3 条旧方案（完整轨迹、`slimmed_at=NULL`）→ `POST /api/cases/1/slim {"batch_size":2}`：分 2 批处理 3 条、9 份轨迹全部瘦身、`remaining_plans=0`，重跑 `processed=0`；
+   - 按原方案号读回：`GET /api/cases/1/plans/4` 轨迹逐值一致，页面 `/cases/1/plans/4` 显示“当时的逐班闭合轨迹”与“轨迹已瘦身”；
+   - 核实第 3 班→搜索→再核实第 2 班→搜索：两次沿用同一方案号，`last_result.verified_positions=[1,2]`（最近一次自己的条件），方案号下快照仍为 `[2]`（当时的条件）；
+   - gunicorn 错误日志无 traceback。
+3. **性能**：14 班满配全枚举平均约 **0.2 s/次**；瘦身/还原为 O(班数) 重算，详情页响应仍在几十毫秒级。
 4. `docker-compose.yml` 已用 PyYAML 解析校验；Dockerfile 基于 `python:3.11-slim` + `pip install -r requirements.txt` + gunicorn `wsgi:app`，与本地实测命令一致。
 
 ---
 
 ## 八、未完成项 / 限制（如实说明）
 
-1. **本交付沙箱内没有 docker / dockerd / podman，也没有 `/var/run/docker.sock`**，因此 **未能在本机实际执行 `docker compose up --build`**；GitHub 上的 compose 插件二进制下载在沙箱网络中两次中断，也没能跑成 `docker compose config` 的官方 schema 校验。已完成的替代验证是：YAML 解析通过、Dockerfile 命令与已实测的 gunicorn 启动方式一致、依赖在 Python 3.11 虚拟环境中全部安装并测试通过。首次在有 Docker 的环境构建时仍建议人工跑一次 `docker compose up --build`。
+1. **本交付沙箱内没有 docker / dockerd / podman，也没有 `/var/run/docker.sock`**，因此 **未能在本机实际执行 `docker compose up --build`**。已完成的替代验证是：YAML 解析通过、Dockerfile 命令与已实测的 gunicorn 启动方式一致、依赖在 Python 3.11 虚拟环境中全部安装并测试通过。首次在有 Docker 的环境构建时仍建议人工跑一次 `docker compose up --build`。
 2. 环境中没有无头浏览器，未做截图像素级视觉核对；页面正确性通过 Flask 测试客户端断言与真实 HTTP 抓取的关键文案/徽章 grep 验证。
-3. 按任务范围未做登录鉴权、多租户与 CSRF 防护；SECRET_KEY 在 compose 中给了默认值，正式内网部署请通过环境变量覆盖，并置于反向代理/鉴权之后。
-4. CSV 没有官方固定 schema，解析器按题目语义做了常见中英文/长表/位置兜底；若审计方实际模板表头非常特殊，可能需要在 `app/core.py` 的别名表中增补列名。
-5. 搜索为精确暴力枚举（14 班内瞬时完成）；若将来放宽班数上限，需要改为带约束的动态规划/搜索算法。
-6. 核实“撤销”会保留 `verifications` 行并写 `revoked_at`，页面只展示当前有效核实状态；暂无独立的审计时间线页面（数据已留存，可直接查库）。
+3. 轨迹还原依赖“班报与航次参数不变”：当前应用没有修改班报/参数的入口，因此还原恒定成立；若将来开放编辑，需先把被瘦身轨迹恢复为逐班落库再允许改数。
+4. 瘦身以“轨迹”为粒度保留原值；单条方案 JSON 损坏时按“保留原值”处理并计入 `plans_kept`，不会拖垮同批其他行，但该条永远不会被瘦身（剩余数可能因此不为 0，属如实呈现）。
+5. 按任务范围未做登录鉴权、多租户与 CSRF 防护；SECRET_KEY 在 compose 中给了默认值，正式内网部署请通过环境变量覆盖，并置于反向代理/鉴权之后。
+6. CSV 没有官方固定 schema，解析器按题目语义做了常见中英文/长表/位置兜底；若审计方实际模板表头非常特殊，可能需要在 `app/core.py` 的别名表中增补列名。
+7. 搜索为精确暴力枚举（14 班内瞬时完成）；若将来放宽班数上限，需要改为带约束的动态规划/搜索算法。
+8. 核实“撤销”会保留 `verifications` 行并写 `revoked_at`，页面只展示当前有效核实状态；暂无独立的审计时间线页面（数据已留存，可直接查库）。

@@ -1,0 +1,84 @@
+{% extends "base.html" %}
+{% block title %}方案 #{{ plan_row.id }} · {{ case.name }} · 港务耗油核查{% endblock %}
+{% block content %}
+
+<section class="page-head detail-head">
+  <div>
+    <p class="breadcrumb">
+      <a href="{{ url_for('index') }}">核查列表</a> /
+      <a href="{{ url_for('case_detail', case_id=case.id) }}">#{{ case.id }} {{ case.name }}</a> /
+      方案 #{{ plan_row.id }}
+    </p>
+    <h1>方案 #{{ plan_row.id }} · 换 {{ plan_row.swap_count }} 张班报</h1>
+    <p class="muted small">
+      保存于 {{ plan_row.created_at|dt }} ·
+      {% if plan_row.slimmed_at %}
+        轨迹已瘦身（{{ plan_row.slimmed_at|dt }}）：以下逐班存量由班报 + 当时选单实时还原
+      {% else %}
+        轨迹为逐班落库的原始存储
+      {% endif %}
+    </p>
+  </div>
+  <a class="btn btn-ghost" href="{{ url_for('case_detail', case_id=case.id) }}#plans">返回核查页</a>
+</section>
+
+{% if result %}
+<section class="card">
+  <h2>当时保存的核实条件与结果</h2>
+  <p class="muted small">
+    以下内容来自该方案保存时的结果快照，不随当前核实状态重算。
+  </p>
+  <div class="param-bar">
+    <div class="param"><span class="param-label">当时已核实班次</span><span class="param-value">
+      {% if verified_at_search %}
+        {% for p in verified_at_search %}第 {{ p + 1 }} 班{% if not loop.last %}、{% endif %}{% endfor %}
+      {% else %}暂无{% endif %}
+    </span></div>
+    <div class="param"><span class="param-label">当时基准结论</span><span class="param-value">
+      {{ result.baseline.conclusion_zh if result.baseline and result.baseline.conclusion_zh else '—' }}
+    </span></div>
+    <div class="param"><span class="param-label">翻转后总耗油</span><span class="param-value strong">{{ total_consume_display }} L</span></div>
+    <div class="param"><span class="param-label">结论</span><span class="param-value strong">{{ conclusion_zh }}</span></div>
+  </div>
+  <p>
+    <strong>所换班次：</strong>
+    {% for no in swap_nos %}<span class="swap-chip">第 {{ no }} 班 → 备选</span>{% endfor %}
+  </p>
+  {% if not usability.usable %}
+    <p class="notice notice-stale">
+      按当前核实状态，第 {{ usability.conflict_shift_nos|join('、') }} 班现用班报已被核实，
+      该旧方案<strong>现已不可用</strong>（这只是当前状态提示，不改变上方当时保存的结果）。
+    </p>
+  {% endif %}
+</section>
+
+<section class="card">
+  <h2>当时的逐班闭合轨迹</h2>
+  {% if trajectory %}
+  <div class="table-scroll">
+    <table class="data-table compact">
+      <thead><tr><th>班次</th><th>选用</th><th class="num">加注 (L)</th><th class="num">耗油 (L)</th><th class="num">班末存量 (L)</th></tr></thead>
+      <tbody>
+        {% for t in trajectory %}
+        <tr class="{{ 'row-swapped' if t.use_alt else '' }}">
+          <td>{{ t.label }}</td>
+          <td>{% if t.use_alt %}<span class="badge badge-alt">备选</span>{% else %}现用{% endif %}</td>
+          <td class="num">{{ t.refuel }}</td>
+          <td class="num">{{ t.consume }}</td>
+          <td class="num">{{ t.stock_display }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+    <p class="notice notice-blocked">该方案保存的结果中没有可展示的逐班轨迹。</p>
+  {% endif %}
+</section>
+{% else %}
+<section class="card">
+  <p class="notice notice-blocked">该方案保存的结果数据无法解析，无法展示当时轨迹。</p>
+</section>
+{% endif %}
+
+{% endblock %}
